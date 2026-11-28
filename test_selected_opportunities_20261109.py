@@ -100,6 +100,33 @@ with patch.object(top,'collect',return_value=view):
         self.assertEqual([x['ticker'] for x in view['rising_watch']],[ticker])
         self.assertTrue(view['rising_watch'][0]['technical_only'])
 
+    def test_open_multisession_scenario_stays_visible_before_ai(self):
+        f=self.sample(1);ticker=self.clone_job(f,'FAILED')
+        with f.store.transaction() as db:
+            row=db.execute("SELECT payload FROM observations WHERE ticker=? AND interval='1h' ORDER BY id DESC LIMIT 1",(ticker,)).fetchone()
+            snapshot=KI.load_payload(row['payload']);at=snapshot['acquired_at']
+            db.execute('''INSERT INTO market_scenarios(
+                scenario_id,ticker,direction,market,started_at,start_session,
+                initial_reference_price,initial_trigger_price,breakout_level,breakout_at,
+                invalidation_level,latest_price,peak_price,cumulative_move_pct,
+                lifecycle_status,phase,algorithm_version,reconstructed,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',(
+                'persistent_'+ticker,ticker,'UP','GPW' if ticker.endswith('.WA') else 'USA',
+                at,str(snapshot['candle_time'])[:10],snapshot['price']*.8,snapshot['price'],
+                snapshot['price']*.9,at,snapshot['price']*.8,snapshot['price'],snapshot['price'],
+                25.0,'OPEN','TECHNICAL_WATCH','test',0,at,at))
+        view=self.read(f)
+        self.assertEqual(view['cards'],[])
+        self.assertEqual([x['ticker'] for x in view['rising_watch']],[ticker])
+        card=view['rising_watch'][0]
+        self.assertTrue(card['technical_only'])
+        self.assertEqual(card['multi_session_scenario']['scenario_id'],'persistent_'+ticker)
+        rendered=top.cards_html(KI,[card],NOW)
+        self.assertIn('ruch od stałej bazy: 25,00 %',rendered)
+        self.assertIn('Późniejsze potwierdzone zamknięcia sesji: 0',rendered)
+        self.assertIn('Pierwsza pełna ocena AI jest uruchamiana przez istotny ruch',rendered)
+        self.assertNotIn('0/3',rendered)
+
     def test_current_reading_with_adverse_retrace_removes_old_positive(self):
         f=self.sample(1)
         with f.store.transaction() as db:
@@ -139,7 +166,27 @@ with patch.object(top,'collect',return_value=view):
         self.assertIn('Bid/ask',html)
         self.assertIn('Źródła i fakty',html)
         self.assertIn('Zapisane fundamenty',html)
+        self.assertIn('Podsumowanie odczytów kontrolnych',html)
+        self.assertNotIn('&quot;acquired_at&quot;',html)
+        self.assertNotIn('activity_evidence',html)
+        self.assertNotIn('volume_in_candle',html)
+        self.assertNotIn('proofs',html)
+        self.assertNotIn('obliczono:',html)
         self.assertNotIn('.ki-indicators{',html)
+
+    def test_internal_session_samples_are_summarized_in_polish(self):
+        session={'observations':[
+            {'acquired_at':'2026-11-27T09:00:00+00:00','price':.43,
+             'volume_in_candle':100.,'activity_evidence':'BASELINE_ONLY','proofs':0},
+            {'acquired_at':'2026-11-27T09:15:00+00:00','price':.45,
+             'volume_in_candle':1500.,'activity_evidence':'VOLUME_INCREASE','proofs':1}]}
+        html=''.join(top.session_observation_summary(session,'PLN'))
+        self.assertIn('Odczyty kontrolne: 2',html)
+        self.assertIn('narastanie wolumenu',html)
+        self.assertIn('0,4300 PLN',html)
+        self.assertIn('0,4500 PLN',html)
+        for internal in ('acquired_at','volume_in_candle','activity_evidence','proofs'):
+            self.assertNotIn(internal,html)
 
     def test_mobile_cards_escape_content_and_have_native_accessible_details(self):
         f=self.sample(1);card=self.read(f)['cards'][0]
@@ -161,7 +208,7 @@ with patch.object(top,'collect',return_value=view):
                 if tag=='details':self.details+=1
                 if tag=='summary':self.summaries+=1
         parser=Parser();parser.feed(html)
-        self.assertGreaterEqual(parser.details,2);self.assertEqual(parser.details,parser.summaries)
+        self.assertGreaterEqual(parser.details,1);self.assertEqual(parser.details,parser.summaries)
 
     def test_scenarios_are_conditional_and_expired_conditions_are_labelled(self):
         plan={'status':'CONDITIONAL','interval':'1h','valid_until':(NOW+timedelta(minutes=5)).isoformat(),

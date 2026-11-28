@@ -3,7 +3,6 @@ from collections import Counter
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from html import escape
-import json
 import math
 import sqlite3
 import company_orchestrator as orchestrator
@@ -124,6 +123,38 @@ def collect(api, store, now=None, market='Wszystkie'):
                     represented.add(ticker)
                 except (ValueError,TypeError,KeyError,OverflowError):
                     excluded['Niepoprawny zapis obserwacji technicznej']+=1
+        # A durable multi-session scenario is visible from its first material
+        # move.  Ranking and AI decide promotion, never whether the history
+        # continues to exist.
+        if 'market_scenarios' in tables:
+            scenarios=db.execute('''SELECT s.*,
+                (SELECT count(*) FROM scenario_session_confirmations x
+                 WHERE x.scenario_id=s.scenario_id) AS confirmed_sessions
+                FROM market_scenarios s
+                WHERE s.lifecycle_status='OPEN' AND s.direction='UP'
+                ORDER BY s.updated_at DESC''').fetchall()
+            for saved in scenarios:
+                ticker=saved['ticker']
+                if (ticker in represented or ticker not in ticks or market!='Wszystkie' and
+                        (ticker.endswith('.WA'))!=(market=='GPW')):continue
+                raw=db.execute("SELECT payload FROM observations WHERE ticker=? AND interval='1h' ORDER BY id DESC LIMIT 1",(ticker,)).fetchone()
+                if not raw:continue
+                try:
+                    snapshot=api.load_payload(raw[0]);at=stamp(snapshot.get('acquired_at'))
+                    if not at or not 0<=(current-at).total_seconds()<=900:continue
+                    manifest=api.build_analysis_manifest({'snapshot':snapshot,'autonomous_assessment_version':1},{'sources':[]})
+                    score=(manifest.get('technical') or {}).get('directional_score')
+                    scenario=dict(saved)
+                    result['rising_watch'].append({'event_id':None,'ticker':ticker,'snapshot':snapshot,
+                        'analysis':None,'context':{},'manifest':manifest,'score':score,
+                        'orchestration':{'role':orchestrator.WATCH,'role_label':'Trwały scenariusz wielosesyjny'},
+                        'evidence_review':None,'review_at':saved['updated_at'],
+                        'latest_at':snapshot.get('acquired_at'),'valid_until':min(
+                            at+timedelta(minutes=15),stamp(snapshot['candle_end'])).isoformat(),
+                        'batch_at':None,'technical_only':True,'multi_session_scenario':scenario})
+                    represented.add(ticker)
+                except (ValueError,TypeError,KeyError,OverflowError):
+                    excluded['Niepoprawny zapis scenariusza wielosesyjnego']+=1
     for bucket in ('cards','rising_watch','warnings'):
         result[bucket].sort(key=lambda c:(-(c['score'] if api.finite_number(c['score']) else -1),
             -stamp(c['snapshot']['acquired_at']).timestamp(),c['ticker']))
@@ -152,6 +183,51 @@ def without_embedded_style(value):
         if open_end<0 or end<0:break
         text=text[:start]+text[end+8:]
     return text
+
+
+def _number(value):
+    return isinstance(value,(int,float)) and not isinstance(value,bool) and math.isfinite(value)
+
+
+def session_observation_summary(session,currency):
+    """Turn internal scan samples into short Polish evidence, never raw JSON."""
+    observations=[row for row in session.get('observations',[]) if isinstance(row,dict)]
+    if not observations:return [paragraph('Brak zapisanych odczytów kontrolnych sesji.','ki-top5-note')]
+    prices=[float(row['price']) for row in observations if _number(row.get('price'))]
+    volumes=[row for row in observations if _number(row.get('volume_in_candle'))]
+    lines=[paragraph('Odczyty kontrolne: '+str(len(observations))+'. Dane służą do potwierdzania ceny i narastania wolumenu; każdy odczyt jest liczony tylko raz.','ki-top5-note')]
+    if prices:
+        change=(prices[-1]/prices[0]-1)*100 if prices[0]>0 else None
+        text=('Od pierwszego do ostatniego odczytu cena zmieniła się z '
+              +number_text(prices[0],currency,4)+' do '+number_text(prices[-1],currency,4))
+        if _number(change):text+=' ('+number_text(change,'%',2)+')'
+        lines.append(paragraph(text+'.'))
+        lines.append(paragraph('Zakres zapisanych odczytów: minimum '+number_text(min(prices),currency,4)
+            +' · maksimum '+number_text(max(prices),currency,4)+'.'))
+    if volumes:
+        strongest=max(volumes,key=lambda row:float(row.get('volume_in_candle') or 0))
+        lines.append(paragraph('Najwyższy narastający wolumen zaobserwowany w pojedynczej świecy: '
+            +number_text(strongest.get('volume_in_candle'),'szt.',0)
+            +' · odczyt '+time_text(strongest.get('acquired_at'))+'.'))
+    activity={str(row.get('activity_evidence') or '') for row in observations}
+    if activity & {'VOLUME_INCREASE','NEW_CANDLE_VOLUME'}:
+        lines.append(paragraph('W kolejnych odczytach potwierdzono narastanie wolumenu. Otwarta świeca może mieć jeszcze niepełny wolumen.','ki-top5-note'))
+    elif activity:
+        lines.append(paragraph('Nie zapisano wystarczającego potwierdzenia wzrostu aktywności.','ki-top5-note'))
+    return lines
+
+
+def candle_state(value):
+    return {'CLOSED':'Zamknięta','OPEN':'Otwarta','PARTIAL':'Niepełna'}.get(str(value or '').upper(),'Nieustalony')
+
+
+def historical_outcome_text(horizon,stats):
+    label=str(horizon).replace(' sesji',' sesji').strip()
+    computed=int(stats.get('computed') or 0)
+    mean=number_text(stats.get('mean_price_change_pct'),'%',2)
+    return (label+': znaleziono '+str(computed)+' '+('przypadek' if computed==1 else 'przypadki' if 2<=computed<=4 else 'przypadków')
+            +'; średnia późniejsza zmiana ceny wyniosła '+mean+'. '
+            +'To opis zapisanej historii, a nie prognoza obecnego ruchu.')
 
 
 def scenario_text(plan,now):
@@ -203,8 +279,8 @@ def full_html(api,card,now):
     html+=table([{'Świeca':time_text(b.get('time')),'Otwarcie':number_text(b.get('open')),
         'Maksimum':number_text(b.get('high')),'Minimum':number_text(b.get('low')),
         'Zamknięcie':number_text(b.get('close')),'Wolumen':number_text(b.get('volume'),digits=0),
-        'Stan':b.get('status','—')} for b in session.get('candles',[])])
-    html+='<details><summary>Odczyty kontrolne sesji</summary><pre>'+escape(json.dumps(session.get('observations',[]),ensure_ascii=False,indent=2))+'</pre></details>'
+        'Stan':candle_state(b.get('status'))} for b in session.get('candles',[])])
+    html+='<h4>Podsumowanie odczytów kontrolnych</h4>'+''.join(session_observation_summary(session,s.get('currency') or ''))
     html+='<h4>Źródła i fakty przyjęte do oceny</h4>'
     sources={x['id']:x for x in ctx.get('sources',[])}
     for fact in a.get('context',[]):
@@ -229,7 +305,7 @@ def full_html(api,card,now):
     history=bg.get('daily_history') or {}
     html+=paragraph('Historia dzienna: '+str(history.get('sample_count',0))+' sesji · '+str(history.get('period_from') or '—')+' → '+str(history.get('period_to') or '—'),'ki-top5-note')
     for horizon,stats in (bg.get('own_signal_outcomes') or {}).get('groups',{}).items():
-        html+=paragraph(str(horizon)+' · obliczono: '+str(stats.get('computed',0))+' · średnia zmiana ceny: '+number_text(stats.get('mean_price_change_pct'),'%',2),'ki-top5-note')
+        html+=paragraph(historical_outcome_text(horizon,stats),'ki-top5-note')
     return html+'</details>'
 
 
@@ -265,6 +341,28 @@ def cards_html(api,cards,now):
             html+='<h4>Bieżąca obserwacja techniczna</h4>'+paragraph(
                 'Warunki techniczne obserwacji są spełnione. Ocena AI nie została jeszcze poprawnie zakończona; nie blokuje to dalszego monitorowania ceny, aktywności i poziomów.',
                 'ki-top5-preliminary')
+            scenario=card.get('multi_session_scenario') or {}
+            if scenario:
+                phase_labels={
+                    'TECHNICAL_WATCH':'trwała obserwacja techniczna',
+                    'CONFIRMING':'ruch podtrzymany',
+                    'AI_DUE':'aktualizacja AI należna',
+                    'ACTIVE':'aktywny scenariusz',
+                }
+                html+=paragraph(
+                    'Scenariusz wielosesyjny od '+str(scenario.get('start_session') or 'brak daty')
+                    +' · stan: '+phase_labels.get(str(scenario.get('phase') or ''),str(scenario.get('phase') or 'obserwacja'))
+                    +' · ruch od stałej bazy: '+number_text(scenario.get('cumulative_move_pct'),'%',2)+'.',
+                    'ki-top5-preliminary')
+                html+=paragraph(
+                    'Stała baza scenariusza: '+number_text(scenario.get('initial_reference_price'),currency,4)
+                    +' · poziom wybicia: '+number_text(scenario.get('breakout_level'),currency,4)
+                    +' · poziom zanegowania: '+number_text(scenario.get('invalidation_level'),currency,4)+'.',
+                    'ki-top5-note')
+                html+=paragraph(
+                    'Późniejsze potwierdzone zamknięcia sesji: '+str(scenario.get('confirmed_sessions',0))
+                    +'. Pierwsza pełna ocena AI jest uruchamiana przez istotny ruch, bez czekania na trzy sesje.',
+                    'ki-top5-note')
         elif narrative:html+=company_narrative.html(narrative)
         else:
             html+='<h4>Werdykt AI · dlaczego obserwować</h4>'+paragraph(a['final_review']['explanation'])
@@ -323,7 +421,10 @@ def render(api,store,auto_refresh=True):
         if view['cards']:st.markdown(cards_html(api,view['cards'],now),unsafe_allow_html=True)
         else:st.info('Brak aktualnych wzrostów z kompletnym planem SL/TP. Wcześniejsze sygnały pozostają w obserwacjach poniżej i w „Końcowych ocenach AI”.')
         import radar_ai
-        for card in view['cards']:
+        shared_seen=set()
+        for card in view['cards']+view['rising_watch']:
+            if card['ticker'] in shared_seen:continue
+            shared_seen.add(card['ticker'])
             with st.expander('Aktualizowana ocena AI · '+card['ticker']):
                 radar_ai.render_latest(store,card['ticker'])
         for bucket,title in (('rising_watch','Wzrosty do obserwacji · bez kompletnego planu'),):

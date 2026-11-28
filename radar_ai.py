@@ -127,7 +127,8 @@ def schedule(api,store,now=None):
             chosen={**chosen,'portfolio':portfolio_context(api,store,snap,chosen['portfolio'])}
         rows=large_movement.daily_rows(api,store,snap)
         material=large_movement.packet(api,store,snap,rows,large_movement.setup(snap,rows))
-        packet={'selection':chosen,'material':material,'daily_last':rows[-1]['time'] if rows else None}
+        packet={'selection':chosen,'material':material,'daily_last':rows[-1]['time'] if rows else None,
+                'review_fingerprint':material['review_fingerprint']}
         requeued=False
         with store.transaction() as c:
             schema(c)
@@ -135,6 +136,10 @@ def schedule(api,store,now=None):
             if 'large_movement_jobs' in tables and c.execute("SELECT 1 FROM large_movement_jobs WHERE ticker=? AND state IN ('QUEUED','RUNNING')",(chosen['ticker'],)).fetchone():continue
             if c.execute("SELECT 1 FROM analysis_jobs j JOIN events e ON e.id=j.event_id WHERE e.ticker=? AND j.state IN ('PENDING_CONTEXT','PENDING_AI','RUNNING')",(chosen['ticker'],)).fetchone():continue
             if c.execute("SELECT 1 FROM radar_ai_jobs WHERE ticker=? AND state IN ('QUEUED','RUNNING')",(chosen['ticker'],)).fetchone():continue
+            if 'large_movement_jobs' in tables and c.execute("""SELECT 1 FROM large_movement_jobs
+                WHERE ticker=? AND json_extract(packet,'$.review_fingerprint')=?
+                  AND state NOT IN ('FAILED','INVALID_PACKET','PACKET_TOO_LARGE','EXPIRED') LIMIT 1""",
+                (chosen['ticker'],packet['review_fingerprint'])).fetchone():continue
             old=c.execute('SELECT * FROM radar_ai_jobs WHERE ticker=? ORDER BY created_at DESC LIMIT 1',(chosen['ticker'],)).fetchone()
             if old and old['state']=='DEFERRED_BUDGET':
                 old_day=stamp(old['created_at']).astimezone(timezone.utc).date()
@@ -277,7 +282,9 @@ def analyst_instructions():
         'czy potwierdza kierunek. RSI, MACD, ADX, średnie, ATR, Bollinger i pozostałe wskaźniki łącz w argument — nie twórz katalogu. '
         'Jeśli dostępne są derived.target_distance_pct, derived.invalidation_distance_pct i derived.reward_risk, użyj ich do oceny '
         'asymetrii. Jeśli ich nie ma, nazwij brak poziomu, ale nie wymyślaj wartości. '
-        '\n\nTREŚĆ SEKCJI. summary: werdykt, etap ruchu i jeden dominujący powód. data_quality: osobno oceń kompletność i świeżość '
+        '\n\nTREŚĆ SEKCJI. summary: werdykt, etap ruchu i jeden dominujący powód. Gdy istnieją fakty scenario.*, rozróżnij '
+        'bieżącą zmianę dzienną od skumulowanego ruchu od stałej bazy scenariusza; jednodniowa korekta nie usuwa '
+        'wielosesyjnego ruchu bez spełnienia warunku zanegowania. data_quality: osobno oceń kompletność i świeżość '
         'techniki, historii, aktywności, źródeł i fundamentów oraz napisz, jakie wnioski nadal są uprawnione. technical: struktura ceny, '
         'średnie, Bollinger, VWAP, Fibo i konflikt horyzontów. momentum: wspólny sens RSI, ROC, MACD/histogramu, ADX/DI i Stochastic. '
         'activity: liczbowe porównanie wolumenu i znaczenie dla jakości ruchu. levels: '
@@ -394,15 +401,9 @@ def process_once(api,store,keys,now=None,transport=None,job_id=None):
         news=c.execute('SELECT state FROM issuer_watch_jobs WHERE ticker=? ORDER BY created_at DESC LIMIT 1',(row['ticker'],)).fetchone()
         if news and news['state'] in ('QUEUED','RUNNING') and at-stamp(row['created_at'])<timedelta(minutes=3):return False
         start=at.replace(hour=0,minute=0,second=0,microsecond=0).isoformat()
-        used=c.execute("SELECT count(*) FROM radar_ai_jobs WHERE started_at>=? AND COALESCE(json_extract(packet,'$.manual_requested'),0)<>1",(start,)).fetchone()[0]
-        used+=c.execute('SELECT count(*) FROM large_movement_jobs WHERE started_at>=?',(start,)).fetchone()[0]
-        # Count all legacy automated jobs created today conservatively; no extra
-        # daily budget is introduced when switching from the former pipeline.
-        used+=c.execute('SELECT count(*) FROM analysis_jobs j JOIN events e ON e.id=j.event_id WHERE e.created_at>=?',(start,)).fetchone()[0]
-        ticker_used=c.execute("SELECT count(*) FROM radar_ai_jobs WHERE ticker=? AND started_at>=? AND COALESCE(json_extract(packet,'$.manual_requested'),0)<>1",(row['ticker'],start)).fetchone()[0]
-        ticker_used+=c.execute('SELECT count(*) FROM large_movement_jobs WHERE ticker=? AND started_at>=?',(row['ticker'],start)).fetchone()[0]
+        budget=large_movement.automatic_ai_budget(c,start,row['ticker'],portfolio='PORTFOLIO' in packet['selection']['roles'])
         reason=('EXPIRED' if not manual and (at-stamp(row['market_at'])>timedelta(minutes=30) or not api.market_session_open(row['ticker'],at))
-                else 'DEFERRED_BUDGET' if not manual and (used>=large_movement.MAX_CALLS_DAY or ticker_used>=large_movement.MAX_CALLS_TICKER_DAY)
+                else 'DEFERRED_BUDGET' if not manual and not budget['allowed']
                 else 'KEY_MISSING' if not keys.get('OPENAI_API_KEY') else None)
         if reason:
             c.execute('UPDATE radar_ai_jobs SET state=?,finished_at=? WHERE id=?',
@@ -474,25 +475,75 @@ def run_manual_portfolio(api,store,keys,ticker,now=None,transport=None):
     return finished['state'] if finished else 'NOT_FOUND'
 
 
+def latest_shared_result(store,ticker):
+    """Return the newest completed authored review from either shared queue."""
+    candidates=[]
+    with store.connection() as c:
+        tables={row[0] for row in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'radar_ai_jobs' in tables:
+            row=c.execute("""SELECT 'radar' AS source,finished_at,market_at,result
+                FROM radar_ai_jobs WHERE ticker=? AND state IN ('DONE','PARTIAL')
+                ORDER BY finished_at DESC LIMIT 1""",(ticker,)).fetchone()
+            if row:candidates.append(dict(row))
+        if 'large_movement_jobs' in tables:
+            row=c.execute("""SELECT 'scenario' AS source,finished_at,
+                json_extract(packet,'$.snapshot.acquired_at') AS market_at,result
+                FROM large_movement_jobs WHERE ticker=? AND state='DONE' AND result IS NOT NULL
+                ORDER BY finished_at DESC LIMIT 1""",(ticker,)).fetchone()
+            if row:candidates.append(dict(row))
+    return max(candidates,key=lambda row:str(row.get('finished_at') or '')) if candidates else None
+
+
+def shared_result_view(store,ticker):
+    """One completed result prepared for mandatory reuse in every group UI."""
+    saved=latest_shared_result(store,ticker)
+    if not saved:return None
+    value=json.loads(saved['result']);verdict=value.get('verdict')
+    labels={'STRONG_SETUP':'mocny układ','WATCH':'obserwować','WEAKENED':'osłabienie',
+            'INSUFFICIENT':'niewystarczające dane','ACTIVE':'aktywny scenariusz dużego potencjału',
+            'WATCHING':'wczesna teza wymagająca potwierdzenia','WAIT':'warunki jeszcze niespełnione',
+            'REJECT':'brak podstaw do tej tezy'}
+    authored=value.get('narrative')
+    return {'source':saved.get('source'),'finished_at':saved.get('finished_at'),
+            'market_at':saved.get('market_at'),'verdict':verdict,
+            'verdict_label':labels.get(verdict,str(verdict or 'brak werdyktu')),
+            'narrative_html':company_narrative.html(authored) if authored else '',
+            'has_narrative':bool(authored)}
+
+
+def render_shared_result(saved,historical=False):
+    import streamlit as st
+    value=json.loads(saved['result']);verdict=value.get('verdict')
+    labels={'STRONG_SETUP':'mocny układ','WATCH':'obserwować','WEAKENED':'osłabienie',
+            'INSUFFICIENT':'niewystarczające dane','ACTIVE':'aktywny scenariusz dużego potencjału',
+            'WATCHING':'wczesna teza wymagająca potwierdzenia','WAIT':'warunki jeszcze niespełnione',
+            'REJECT':'brak podstaw do tej tezy'}
+    if historical:
+        st.caption('Ostatnia zakończona wspólna ocena AI: '+str(saved.get('finished_at'))
+                   +' · dane z '+str(saved.get('market_at') or 'brak czasu')+'. Poniższy opis jest historyczny.')
+    st.write('Werdykt AI: '+labels.get(verdict,str(verdict or 'brak werdyktu')))
+    authored=value.get('narrative')
+    if authored:st.markdown(company_narrative.html(authored),unsafe_allow_html=True)
+    else:st.caption('Ocena nie zawiera poprawnego autorskiego uzasadnienia.')
+
+
 def render_latest(store,ticker):
     import streamlit as st
     with store.connection() as c:
         if not c.execute("SELECT 1 FROM sqlite_master WHERE name='radar_ai_jobs'").fetchone():
-            st.caption('Ocena AI: oczekuje na kwalifikację TOP 5, Duży potencjał lub portfel.');return
-        row=c.execute('SELECT * FROM radar_ai_jobs WHERE ticker=? ORDER BY created_at DESC LIMIT 1',(ticker,)).fetchone()
-        completed=c.execute("SELECT * FROM radar_ai_jobs WHERE ticker=? AND state IN ('DONE','PARTIAL') ORDER BY finished_at DESC LIMIT 1",(ticker,)).fetchone()
-    if not row:st.caption('Ocena AI: nie zaplanowano jeszcze oceny tej spółki.');return
+            row=None
+        else:row=c.execute('SELECT * FROM radar_ai_jobs WHERE ticker=? ORDER BY created_at DESC LIMIT 1',(ticker,)).fetchone()
+    shared=latest_shared_result(store,ticker)
+    if not row:
+        if shared:render_shared_result(shared);return
+        st.caption('Ocena AI: nie zaplanowano jeszcze oceny tej spółki.');return
     st.write('Dane techniczne przekazane do AI: '+row['market_at']+' · stan '+row['state'])
     if row['state']=='DEFERRED_BUDGET':
         st.warning('AI oczekuje — dzienny limit został wykorzystany. Monitoring techniczny trwa, a pakiet jest aktualizowany najnowszymi danymi. Zadanie wróci automatycznie po odnowieniu limitu.')
-        if completed:
-            st.caption('Ostatnia zakończona ocena AI: '+str(completed['finished_at'])+' · dane z '+completed['market_at']+'. Poniższy opis jest historyczny, nie bieżący.')
-            value=json.loads(completed['result']);st.write('Poprzedni werdykt AI: '+{'STRONG_SETUP':'mocny układ','WATCH':'obserwować','WEAKENED':'osłabienie','INSUFFICIENT':'niewystarczające dane'}[value['verdict']])
-            st.markdown(company_narrative.html(value['narrative']),unsafe_allow_html=True)
+        if shared:render_shared_result(shared,historical=True)
         return
     if row['state'] in ('DONE','PARTIAL'):
-        value=json.loads(row['result']);st.write('Werdykt AI: '+{'STRONG_SETUP':'mocny układ','WATCH':'obserwować','WEAKENED':'osłabienie','INSUFFICIENT':'niewystarczające dane'}[value['verdict']])
-        st.markdown(company_narrative.html(value['narrative']),unsafe_allow_html=True)
+        render_shared_result(shared or dict(row))
     elif row['state']=='MANUAL_RAW':
         value=json.loads(row['result']);st.warning('Ręcznie zamówiona odpowiedź AI została pokazana w całości, mimo że nie przeszła lokalnej kontroli odwołań. Zweryfikuj liczby z danymi KI.')
         st.write('Werdykt AI: '+{'STRONG_SETUP':'mocny układ','WATCH':'obserwować','WEAKENED':'osłabienie','INSUFFICIENT':'niewystarczające dane'}.get(value.get('verdict'),str(value.get('verdict') or 'brak')))

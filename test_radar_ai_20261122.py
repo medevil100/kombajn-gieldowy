@@ -138,6 +138,20 @@ class RadarAIReviewTests(unittest.TestCase):
             self.assertTrue(KI.process_analysis_once(self.store,{'OPENAI_API_KEY':'fixture'}))
             worker.assert_called_once()
 
+    def test_completed_scenario_review_is_reused_by_top5_and_portfolio_view(self):
+        result={'verdict':'WAIT','narrative':fixture_narrative(full=True)}
+        with self.store.transaction() as c:
+            c.execute('''INSERT INTO large_movement_jobs(
+                id,ticker,cycle_id,state,created_at,started_at,finished_at,packet,result)
+                VALUES(?,?,?,?,?,?,?,?,?)''',(
+                'shared-large','AAA','scenario','DONE',self.now.isoformat(),self.now.isoformat(),
+                self.now.isoformat(),KI.json_text({'snapshot':{'acquired_at':self.now.isoformat()}}),
+                KI.json_text(result)))
+        shared=radar_ai.latest_shared_result(self.store,'AAA')
+        self.assertIsNotNone(shared)
+        self.assertEqual(shared['source'],'scenario')
+        self.assertEqual(json.loads(shared['result'])['verdict'],'WAIT')
+
     def test_selected_groups_schedule_tavily_with_existing_queue_and_no_network(self):
         self.seed()
         with patch('large_movement.daily_rows',return_value=self.rows),patch.object(KI,'service_http',side_effect=AssertionError('network')):

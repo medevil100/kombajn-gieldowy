@@ -4,6 +4,8 @@ References guarantee origin of displayed values, not truth of model interpretati
 No provider calls, new prices, automatic repairs or hidden forecasting confidence.
 """
 import copy
+import hashlib
+import json
 import math
 import re
 
@@ -26,6 +28,44 @@ FULL_SECTIONS={'summary':'Ocena i uzasadnienie','data_quality':'Zakres i wiarygo
 PATTERN=re.compile(r'\[([A-Za-z][A-Za-z0-9_.:-]*)\]')
 
 
+def review_fingerprint(material):
+    """Stable identity of one materially distinct market situation.
+
+    Timestamps, UI roles and formatting are deliberately excluded.  Numeric
+    values are bucketed with the same scale used by automatic significance
+    checks, so a harmless refresh cannot buy a second opinion.
+    """
+    snapshot=material.get('snapshot') or {};matrix=snapshot.get('price_matrix') or {}
+    scenario=material.get('scenario_context') or snapshot.get('multi_session_scenario') or {}
+    indicators=snapshot.get('indicators') or {}
+    horizons=((snapshot.get('trend_context') or {}).get('horizons') or {})
+    def bucket(value,step):
+        return round(float(value)/step) if isinstance(value,(int,float)) and not isinstance(value,bool) and math.isfinite(value) else None
+    price=snapshot.get('price');reference=(scenario.get('initial_reference_price') or matrix.get('anchor_price'))
+    relative=(float(price)/float(reference)-1)*100 if isinstance(price,(int,float)) and isinstance(reference,(int,float)) and reference>0 else None
+    payload={
+        'ticker':snapshot.get('ticker'),'scenario_id':scenario.get('scenario_id'),
+        'phase':scenario.get('phase'),'confirmed_sessions':scenario.get('confirmed_sessions'),
+        'milestone':scenario.get('ai_milestone'),
+        'price_move_3pct_bucket':bucket(relative,3.0),
+        'daily_session':matrix.get('reference_session'),
+        'last_daily_candle':((material.get('daily_candles') or [{}])[-1].get('time')
+                             if material.get('daily_candles') else None),
+        'directions':{key:value.get('direction') for key,value in sorted(horizons.items())},
+        'rsi_7_bucket':bucket(indicators.get('rsi'),7.0),
+        'adx_5_bucket':bucket(indicators.get('adx'),5.0),
+        'rvol_half_bucket':bucket(indicators.get('rvol') or snapshot.get('rvol'),.5),
+        'macd_hist_sign':(1 if indicators.get('last_macd_hist',0)>0 else
+                          -1 if indicators.get('last_macd_hist',0)<0 else 0),
+        'setup_reason':(material.get('setup') or {}).get('reason'),
+        'breakout':(material.get('setup') or {}).get('breakout_20d'),
+        'sources':sorted((item.get('url'),item.get('published_at'))
+                         for item in material.get('sources') or []),
+    }
+    raw=json.dumps(payload,ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False)
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
 def facts_for(snapshot,material):
     """A small numeric catalogue plus full candles elsewhere in the same request."""
     facts={};currency=snapshot.get('currency') or ''
@@ -36,8 +76,24 @@ def facts_for(snapshot,material):
         facts[key]={'label':label,'value':value,'unit':unit,'scope':scope,'as_of':snapshot.get('acquired_at')}
     add('price','Cena z chwili oceny',snapshot.get('price'),currency,'Odczyt ceny, nie aktualne zlecenie')
     matrix=snapshot.get('price_matrix') or {}
-    add('tracking.change_pct','Ruch matrycy technicznej od jej ceny odniesienia',matrix.get('change_pct'),'%','Służy kwalifikacji technicznej; nie nazywaj go zmianą dzienną bez potwierdzonej sesji')
-    add('tracking.reference_price','Cena odniesienia matrycy technicznej',matrix.get('anchor_price'),currency,'Nie jest automatycznie poprzednim zamknięciem bez zgodnej daty sesji')
+    add('tracking.change_pct','Zmiana względem bieżącego dziennego odniesienia matrycy',matrix.get('change_pct'),'%','Nie jest skumulowanym ruchem trwałego scenariusza')
+    add('tracking.reference_price','Bieżąca dzienna cena odniesienia matrycy',matrix.get('anchor_price'),currency,'Może zmieniać się wraz z kolejną potwierdzoną sesją; nie jest stałą bazą scenariusza')
+    scenario=material.get('scenario_context') or snapshot.get('multi_session_scenario') or {}
+    add('scenario.id','Identyfikator trwałego scenariusza wielosesyjnego',scenario.get('scenario_id'),'','Ten sam ruch przez kolejne sesje')
+    add('scenario.started_at','Początek trwałego scenariusza',scenario.get('started_at'),'','Czas pierwszego kwalifikującego ruchu')
+    add('scenario.start_session','Pierwsza sesja scenariusza',scenario.get('start_session'),'','Sesja pierwszego kwalifikującego ruchu')
+    add('scenario.initial_reference_price','Stała cena odniesienia scenariusza',scenario.get('initial_reference_price'),currency,'Nie zmienia się przy kolejnej sesji')
+    add('scenario.initial_trigger_price','Cena pierwszego kwalifikującego ruchu',scenario.get('initial_trigger_price'),currency,'Cena zapisana przy rozpoczęciu scenariusza')
+    add('scenario.cumulative_move_pct','Skumulowany ruch od stałej bazy scenariusza',scenario.get('cumulative_move_pct'),'%','Nie jest zmianą dzienną')
+    add('scenario.breakout_level','Zapisany poziom wybicia scenariusza',scenario.get('breakout_level'),currency,'Poziom obowiązuje przez cały scenariusz')
+    add('scenario.invalidation_level','Poziom zanegowania scenariusza',scenario.get('invalidation_level'),currency,'Zamknięcie sesji poniżej poziomu może zakończyć scenariusz')
+    add('scenario.latest_price','Ostatnia cena zapisana w scenariuszu',scenario.get('latest_price'),currency,'Cena techniczna, nie zlecenie')
+    add('scenario.peak_price','Najwyższa cena zapisana w scenariuszu',scenario.get('peak_price'),currency,'Maksimum od początku tego scenariusza')
+    add('scenario.confirmed_sessions','Liczba potwierdzonych zamkniętych sesji',scenario.get('confirmed_sessions'),'sesji','Unikalne sesje zamknięte ponad poziomem wybicia')
+    add('scenario.phase','Bieżąca faza trwałego scenariusza',scenario.get('phase'),'','Stan lokalny KI, nie werdykt modelu')
+    milestone=scenario.get('ai_milestone') or {}
+    add('scenario.ai_reason','Powód bieżącego kamienia milowego AI',milestone.get('reason'),'','Pierwszy istotny ruch albo późniejsze istotne potwierdzenie')
+    add('scenario.ai_milestone','Numer kamienia milowego AI',milestone.get('milestone'),'','Zero oznacza pierwszą ocenę po istotnym ruchu')
     for key,value in (snapshot.get('indicators') or {}).items():
         if isinstance(value,(int,float)) and not isinstance(value,bool):add('indicator.'+key,key,value,'','Wskaźnik interwału '+str(snapshot.get('interval','1h')))
     for key,value in (snapshot.get('ohlc') or {}).items():add('candle.'+key,key,value,currency,'Bieżąca świeca: '+str(snapshot.get('candle_status')))
@@ -192,7 +248,9 @@ def instructions(full=False):
         'wariant wzrostowy, neutralny i spadkowy z konkretnymi warunkami przejścia, potwierdzenia oraz zanegowania. ' if full else '')
     return ('\nPełne uzasadnienie spółki zapisujesz w narrative, własnymi zdaniami po polsku. '
         'Nie przepisuj katalogu gotowych zdań. Wyjaśnij zależności, sprzeczności, etap ruchu i to, co zmieni ocenę. '
-        'summary: konkretny werdykt, etap ruchu i najważniejszy powód. '+extended+'technical: relacja ceny do średnich, '
+        'summary: konkretny werdykt, etap ruchu i najważniejszy powód. Jeżeli istnieją fakty scenario.*, '
+        'najpierw rozróżnij zmianę dzienną daily.change_pct od całego ruchu scenario.cumulative_move_pct; '
+        'korekta jednego dnia nie może sama wymazać wielosesyjnego kierunku. '+extended+'technical: relacja ceny do średnich, '
         'Bollingera, VWAP, Fibonacciego oraz lokalnej struktury; '
         'nie utożsamiaj RSI z wyceną. activity: porównaj faktyczne zamknięte przedziały, odróżnij narastającą godzinę od całej sesji. '
         'levels: najbliższa przeszkoda przed dalszym celem, warunek potwierdzenia i zanegowania; historyczny szczyt nie jest prognozą. '

@@ -59,7 +59,12 @@ def market_context_html(row):
         if (all(isinstance(x, (int, float)) and not isinstance(x, bool)
                 and math.isfinite(x) and x > 0 for x in (low, high)) and low <= high):
             range_text = number_text(low, digits=4) + ' – ' + number_text(high, currency, digits=4)
-            as_of = '<div class="ki-pf-caption">Zakres z Yahoo Finance · ' + escape(time_text(window.get('as_of'))) + '</div>'
+            coverage=('pełne 52 tygodnie' if window.get('coverage')=='FULL_52_WEEK'
+                      else 'zakres dostępnej historii')
+            samples=(' · '+escape(str(window.get('sample_count')))+' zamkniętych sesji'
+                     if window.get('sample_count') is not None else '')
+            as_of = ('<div class="ki-pf-caption">'+escape(str(window.get('source') or 'Yahoo Finance'))
+                     +' · '+coverage+samples+' · do '+escape(time_text(window.get('as_of')))+'</div>')
     result += ('<div class="ki-pf-detail"><span>Zakres 52 tygodni</span><strong>'
                + escape(range_text) + '</strong></div>' + as_of)
     analyst = row.get('_analyst')
@@ -121,6 +126,16 @@ def cards_html(rows):
                 + escape(item['Wartość']) + '</strong></div>'
                 for item in indicators
             ) + '</details>'
+        shared_ai=row.get('_shared_ai') or {}
+        shared_ai_html=''
+        if shared_ai:
+            shared_ai_html=(
+                '<details class="ki-pf-shared-ai"><summary>Wspólna ocena AI · '
+                +escape(text(shared_ai.get('verdict_label')))+' · '
+                +escape(time_text(shared_ai.get('finished_at')))+'</summary>'
+                +('<p class="ki-pf-caption">Ocena została obowiązkowo przekazana do portfela bez nowego wywołania AI.</p>')
+                +(shared_ai.get('narrative_html') or '<p>Brak poprawnego autorskiego uzasadnienia.</p>')
+                +'</details>')
         cards.append('<article class="ki-pf-card"><div class="ki-pf-heading"><strong>'+field('Ticker')
             +'</strong><span class="'+direction+'">'+field('Zmiana 1H')+'</span>'
             '<button class="ki-pf-ai" type="button" data-ai-ticker="'+field('Ticker')+'" '
@@ -150,6 +165,7 @@ def cards_html(rows):
             '<div class="ki-pf-caption">'+escape(analysis_note)+'</div>'
             '<div class="ki-pf-caption">Dane analizy: '+escape(time_text(analysis.get('as_of')))+'</div></section>'
             +fundamentals_html(row.get('_fundamentals'))+
+            shared_ai_html+
             technical+
             '<details><summary>Ryzyko i dane</summary><p>'+escape(text(row.get('_fresh_reason')))+'</p>'
             +details+'<p>Ryzyko z zapisanej analizy: '+field('Ryzyko')+'</p>'
@@ -175,6 +191,7 @@ def cards_html(rows):
     .ki-pf-level.sl{background:#4c1d24;color:#ffe4e6;border-color:#fb7185}.ki-pf-level.tp{background:#143b2c;color:#dcfce7;border-color:#4ade80}
     .ki-pf-level.support{background:#142b45;color:#bfdbfe;border-color:#60a5fa}.ki-pf-level.resistance{background:#322047;color:#e9d5ff;border-color:#c084fc}
     .ki-pf-card summary{cursor:pointer;min-height:44px;padding-top:10px;color:#c6d0dc}
+    .ki-pf-shared-ai{border-top:2px solid #60a5fa;margin-top:10px}.ki-pf-shared-ai summary{color:#bfdbfe;font-weight:700}
     .ki-pf-card details p{font-size:.85rem;color:#c6d0dc}.ki-pf-detail{display:flex;justify-content:space-between;gap:12px;font-size:.85rem;margin:7px 0}.ki-pf-detail strong{text-align:right}
     @media(max-width:600px){.ki-pf-grid{grid-template-columns:minmax(0,1fr)}.ki-pf-ai{min-height:26px;padding:8px 11px}}
     </style><div class="ki-pf-grid">'''+''.join(cards)+'</div>'

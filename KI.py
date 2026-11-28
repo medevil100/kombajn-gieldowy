@@ -43,7 +43,8 @@ import corporate_feed
 import large_movement
 import technical_radar
 import radar_ai
-from datetime import datetime, timezone
+import scenario_matrix
+from datetime import datetime, timedelta, timezone
 
 STAGE = 3
 SCHEMA_VERSION = 2
@@ -191,6 +192,7 @@ class Store:
             c.executescript(SCHEMA)
             c.executescript(issuer_watch.SCHEMA)
             c.executescript(large_movement.SCHEMA)
+            c.executescript(scenario_matrix.SCHEMA)
             c.execute("INSERT OR IGNORE INTO metadata VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
             c.execute("UPDATE metadata SET value=? WHERE key='schema_version' AND value<>?", (str(SCHEMA_VERSION), str(SCHEMA_VERSION)))
             alert_decisions_ensure(c)
@@ -1284,7 +1286,33 @@ def market_52_week_range(metadata, ticker, now):
             or not 0 <= now.timestamp() - quote_time <= 7 * 86400):
         return None
     return {'low': low, 'high': high, 'currency': currency,
-            'as_of': datetime.fromtimestamp(quote_time, timezone.utc).isoformat()}
+            'as_of': datetime.fromtimestamp(quote_time, timezone.utc).isoformat(),
+            'source':'Yahoo Finance · metadane notowania','coverage':'FULL_52_WEEK'}
+
+
+def stored_market_52_week_range(store,ticker,currency,as_of=None):
+    """Calculate a visible range from KI's saved, closed Yahoo daily candles."""
+    if currency not in ('PLN','USD'):return None
+    current=parse_market_time(as_of or utc_now())
+    session_day=current.astimezone(exchange_zone(ticker)).date()
+    cutoff=session_day-timedelta(days=364)
+    with store.connection() as c:
+        rows=c.execute('''SELECT session_date,low,high,closed_at,source
+            FROM daily_candles WHERE ticker=? AND session_date BETWEEN ? AND ?
+            ORDER BY session_date''',(ticker,cutoff.isoformat(),session_day.isoformat())).fetchall()
+    valid=[row for row in rows if finite_number(row['low'],True) and finite_number(row['high'],True)
+           and row['low']<=row['high']]
+    if not valid:return None
+    first=parse_market_time(valid[0]['session_date']+'T00:00:00+00:00').date()
+    last=parse_market_time(valid[-1]['session_date']+'T00:00:00+00:00').date()
+    full=(len(valid)>=210 and first<=cutoff+timedelta(days=7)
+          and last>=session_day-timedelta(days=7))
+    return {'low':min(row['low'] for row in valid),'high':max(row['high'] for row in valid),
+            'currency':currency,'as_of':valid[-1]['closed_at'],
+            'source':'Zapisana historia dzienna Yahoo Finance',
+            'coverage':'FULL_52_WEEK' if full else 'AVAILABLE_HISTORY',
+            'sample_count':len(valid),'period_from':valid[0]['session_date'],
+            'period_to':valid[-1]['session_date']}
 
 
 def _orig_fetch_market(ticker,interval):
@@ -3793,6 +3821,24 @@ def process_analysis_once(store,keys,event_id=None):
                 if decision['allowed']:context['prepared_ai_request']=prepared
                 context=save_ai_preflight(store,job['event_id'],context,decision)
                 if not decision['allowed']:return True
+            # All automatic provider paths share one cost ceiling.  The current
+            # BUSY_AI row is excluded because no provider call has started yet.
+            ticker=(evidence.get('snapshot') or {}).get('ticker')
+            if ticker:
+                budget_start=parse_market_time(utc_now()).astimezone(timezone.utc).replace(
+                    hour=0,minute=0,second=0,microsecond=0).isoformat()
+                with store.connection() as c:
+                    budget=large_movement.automatic_ai_budget(
+                        c,budget_start,ticker,exclude_analysis_event=job['event_id'])
+                if not budget['allowed']:
+                    tomorrow=(parse_market_time(utc_now()).astimezone(timezone.utc)
+                              +timedelta(days=1)).replace(hour=0,minute=1,second=0,microsecond=0).isoformat()
+                    with store.transaction() as c:
+                        c.execute("""UPDATE analysis_jobs SET state='PENDING_AI',next_attempt_at=?,
+                            last_error='AI oczekuje na odnowienie wspólnego budżetu rynku.',updated_at=?
+                            WHERE event_id=? AND state='BUSY_AI'""",
+                            (tomorrow,utc_now(),job['event_id']))
+                    return True
             stage='AI_REQUEST'
             result,metadata=analyze_event(evidence,context,keys,engine=_engine)
             stage='SAVE_ANALYSIS'
@@ -4705,7 +4751,33 @@ def run_market_cycle(store,stop=None):
                     technical_radar.record(company_review.script_api(globals()),store,snap)
                 results.append({'ticker':t,**result,'opportunity':{'state':'TECHNICAL_RADAR'}})
                 continue
-            large_control=company_orchestrator.coordinate_large_movement(company_review.script_api(globals()),store,snap,cid,utc_now()) if result['status'] not in ('OUT_OF_ORDER','TOO_SOON') else {'status':result['status']}
+            scenario_control={'status':'NOT_EVALUATED'}
+            if result['status'] not in ('OUT_OF_ORDER','TOO_SOON'):
+                session_date=parse_market_time(snap['acquired_at']).astimezone(exchange_zone(t)).date().isoformat()
+                scenario_control=scenario_matrix.record_snapshot(
+                    store,snap,cfg['price_threshold_pct'],session_date,utc_now())
+                scenario_context=scenario_matrix.context(store,t)
+                if scenario_context:
+                    # One scenario contract is carried through ranking, AI,
+                    # panel and notification decisions.  The legacy matrix is
+                    # still the daily reference, never the complete move.
+                    snap={**snap,'multi_session_scenario':scenario_context}
+            scenario_admission=('PERSISTENT_SCENARIO_REVIEW'
+                                if scenario_control.get('ai_due') else None)
+            large_control=(company_orchestrator.coordinate_large_movement(
+                company_review.script_api(globals()),store,snap,cid,utc_now(),
+                admission=scenario_admission,scenario=scenario_control)
+                if result['status'] not in ('OUT_OF_ORDER','TOO_SOON') else {'status':result['status']})
+            if scenario_admission:
+                scenario_job=scenario_matrix.latest_job_for_scenario(
+                    store,scenario_control['scenario_id'],scenario_control.get('ai_reason'),
+                    scenario_control.get('ai_milestone'))
+                if scenario_job:
+                    scenario_matrix.mark_ai_dispatch(
+                        store,scenario_control['scenario_id'],scenario_job.get('state'),
+                        scenario_job.get('id'),scenario_job.get('error_type'),
+                        reason=scenario_control.get('ai_reason') or scenario_matrix.AI_REASON,
+                        milestone=scenario_control.get('ai_milestone',scenario_matrix.AI_MILESTONE))
             issuer_watch.enqueue(company_review.script_api(globals()),store,snap)
             issuer_watch.action_notice(company_review.script_api(globals()),store,snap)
             market_intelligence.refresh_blocked_reference(company_review.script_api(globals()),store,snap)
@@ -4723,7 +4795,8 @@ def run_market_cycle(store,stop=None):
                     store.load_section('settings',{}),at,previous=previous_control)
                 control['connections']['large_movement']=large_control
                 with store.transaction() as c:company_orchestrator.save(company_review.script_api(globals()),c,control)
-            results.append({'ticker':t,**result,'opportunity':opportunity})
+            results.append({'ticker':t,**result,'opportunity':opportunity,
+                            'multi_session_scenario':scenario_control})
             print(json_text({'ticker':t,'interval':cfg['market_interval'],'result':result['status'],'reasons':result['reasons']}),flush=True)
         except MarketRateLimitError as exc:
             results.append({'ticker':t,'status':'RATE_LIMITED','error':str(exc)})
@@ -7219,7 +7292,8 @@ def render_portfolio(store):
             '_indicator_html':indicator_table_html(snap),
             '_intelligence_html':market_intelligence.cards(snap),
             '_technical_events':analyze_events(snap),
-            '_market_52_week_range':snap.get('market_52_week_range'),
+            '_market_52_week_range':(snap.get('market_52_week_range') or
+                stored_market_52_week_range(store,t,cur,snap.get('_acquired_at') or snap.get('acquired_at'))),
             '_acquired_at':snap.get('_acquired_at') or snap.get('acquired_at'),'_risk_at':risk_at,
             'Ticker':t,
             'Akcje':(fmt(position.get('shares'),4) if finite_number(position.get('shares'),True) else '—'),
@@ -7258,6 +7332,9 @@ def render_portfolio(store):
     for row in rows:
         row['_fundamentals'] = fundamentals.get(row['Ticker'])
         row['_analyst'] = analyst.get(row['Ticker'])
+        # A completed shared assessment is mandatory portfolio context.  It is
+        # read from either automatic queue and never triggers another call.
+        row['_shared_ai'] = radar_ai.shared_result_view(store,row['Ticker'])
     card_result=portfolio_interactive_cards(rows)
     selected_ai_ticker=str(getattr(card_result,'ai',None) or '').strip().upper()
     if selected_ai_ticker and selected_ai_ticker in visible_tickers:

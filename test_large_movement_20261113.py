@@ -10,7 +10,9 @@ from unittest.mock import patch
 import KI
 import large_movement as large
 import company_orchestrator
+import company_narrative
 import ki_assistant
+import radar_ai
 from test_company_narrative_20261113 import fixture_narrative
 
 NOW=datetime(2026,11,13,15,30,tzinfo=timezone.utc)
@@ -132,6 +134,105 @@ class LargeMovementTests(unittest.TestCase):
         packet=KI.load_payload(jobs[0]['packet'])
         self.assertEqual(packet['setup']['admission'],'TOP5_FINAL')
         self.assertEqual(cases,[])
+
+    def test_three_session_scenario_queues_exactly_one_full_ai_job(self):
+        scenario={'scenario_id':'scenario_szr_control','confirmed_sessions':3,
+            'cumulative_move_pct':72.5,'breakout_level':1.01}
+        local={**self.local,'eligible':False,'reason':'NO_MATERIAL_SETUP'}
+        with patch.object(large,'setup',return_value=local):
+            scenario.update(ai_reason='THREE_SESSION_CONFIRMATION',ai_milestone=3)
+            first=large.consider(KI,self.store,self.s,'session-3',NOW.isoformat(),
+                admission='PERSISTENT_SCENARIO_REVIEW',scenario=scenario)
+            second=large.consider(KI,self.store,self.s,'session-3-repeat',NOW.isoformat(),
+                admission='PERSISTENT_SCENARIO_REVIEW',scenario=scenario)
+        self.assertEqual(first,'QUEUED')
+        self.assertEqual(second,'IN_PROGRESS')
+        with self.store.connection() as c:
+            jobs=c.execute('SELECT * FROM large_movement_jobs').fetchall()
+        self.assertEqual(len(jobs),1)
+        packet=KI.load_payload(jobs[0]['packet'])
+        self.assertEqual(packet['setup']['admission'],'PERSISTENT_SCENARIO_REVIEW')
+        self.assertEqual(packet['setup']['scenario_id'],'scenario_szr_control')
+        self.assertEqual(packet['setup']['scenario_ai_reason'],'THREE_SESSION_CONFIRMATION')
+        self.assertEqual(packet['setup']['scenario_ai_milestone'],3)
+        self.assertEqual(packet['setup']['confirmed_sessions'],3)
+        self.assertEqual(packet['setup']['scenario_cumulative_move_pct'],72.5)
+
+    def test_initial_material_move_queues_full_ai_before_any_closed_confirmation(self):
+        scenario={'scenario_id':'scenario_penny_initial','confirmed_sessions':0,
+            'cumulative_move_pct':5.0,'breakout_level':1.01,
+            'ai_reason':'INITIAL_MATERIAL_MOVE','ai_milestone':0}
+        local={**self.local,'eligible':False,'reason':'NO_MATERIAL_SETUP'}
+        with patch.object(large,'setup',return_value=local):
+            state=large.consider(KI,self.store,self.s,'initial-move',NOW.isoformat(),
+                admission='PERSISTENT_SCENARIO_REVIEW',scenario=scenario)
+        self.assertEqual(state,'QUEUED')
+        with self.store.connection() as c:
+            packet=KI.load_payload(c.execute('SELECT packet FROM large_movement_jobs').fetchone()[0])
+        self.assertEqual(packet['setup']['scenario_ai_reason'],'INITIAL_MATERIAL_MOVE')
+        self.assertEqual(packet['setup']['scenario_ai_milestone'],0)
+        self.assertIn('Pierwszy istotny ruch',packet['setup']['admission_reason'])
+
+    def test_shared_budget_protects_usa_and_reserves_four_portfolio_reviews(self):
+        start=NOW.replace(hour=0,minute=0,second=0,microsecond=0).isoformat()
+        with self.store.transaction() as c:
+            radar_ai.schema(c)
+            # The complete GPW slice is protected from the USA slice,
+            # regardless of which automatic queue performed the calls.
+            for i in range(10):
+                c.execute('''INSERT INTO large_movement_jobs(
+                    id,ticker,cycle_id,state,created_at,started_at,packet)
+                    VALUES(?,?,?,?,?,?,?)''',(
+                    'lg'+str(i),'G'+str(i)+'.WA','c','DONE',NOW.isoformat(),NOW.isoformat(),'{}'))
+            for i in range(large.MAX_CALLS_GPW-10):
+                c.execute('''INSERT INTO radar_ai_jobs(
+                    id,ticker,state,created_at,market_at,started_at,packet)
+                    VALUES(?,?,?,?,?,?,?)''',(
+                    'rg'+str(i),'R'+str(i)+'.WA','DONE',NOW.isoformat(),NOW.isoformat(),NOW.isoformat(),'{}'))
+        with self.store.connection() as c:
+            self.assertFalse(large.automatic_ai_budget(c,start,'NOWA.WA')['allowed'])
+            self.assertTrue(large.automatic_ai_budget(c,start,'NEWUSA')['allowed'])
+        with self.store.transaction() as c:
+            # The USA/Nasdaq slice uses the second exchange allocation.  The
+            # ordinary pool is now 96/96, but four protected portfolio calls remain.
+            for i in range(large.MAX_CALLS_USA):
+                event='usa'+str(i)
+                c.execute('INSERT INTO events VALUES(?,?,?,?,?)',(
+                    event,'U'+str(i),'1h',NOW.isoformat(),'{}'))
+                c.execute('INSERT INTO analysis_jobs(event_id,state,updated_at) VALUES(?,?,?)',(
+                    event,'DONE',NOW.isoformat()))
+        with self.store.connection() as c:
+            self.assertFalse(large.automatic_ai_budget(c,start,'NEXTUSA')['allowed'])
+            self.assertTrue(large.automatic_ai_budget(c,start,'PORTFOLIO',portfolio=True)['allowed'])
+        with self.store.transaction() as c:
+            for i in range(4):
+                c.execute('''INSERT INTO radar_ai_jobs(
+                    id,ticker,state,created_at,market_at,started_at,packet)
+                    VALUES(?,?,?,?,?,?,?)''',(
+                    'portfolio'+str(i),'P'+str(i),'DONE',NOW.isoformat(),NOW.isoformat(),NOW.isoformat(),
+                    KI.json_text({'selection':{'roles':['PORTFOLIO']}})))
+        with self.store.connection() as c:
+            self.assertFalse(large.automatic_ai_budget(c,start,'PORTFOLIO',portfolio=True)['allowed'])
+
+    def test_packet_loads_authoritative_multisession_context_for_ai(self):
+        with self.store.transaction() as c:
+            c.execute('''INSERT INTO market_scenarios(
+                scenario_id,ticker,direction,market,started_at,start_session,
+                initial_reference_price,initial_trigger_price,breakout_level,breakout_at,
+                invalidation_level,latest_price,peak_price,cumulative_move_pct,
+                lifecycle_status,phase,algorithm_version,reconstructed,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',(
+                'scenario_aaa','AAA','UP','USA','2026-11-10T15:00:00+00:00','2026-11-10',
+                1.0,1.05,1.04,'2026-11-10T15:00:00+00:00',1.0,1.2,1.3,20.0,
+                'OPEN','TECHNICAL_WATCH','test',0,NOW.isoformat(),NOW.isoformat()))
+        material=self.packet()
+        context=material['scenario_context']
+        self.assertEqual(context['scenario_id'],'scenario_aaa')
+        self.assertEqual(context['initial_reference_price'],1.0)
+        self.assertEqual(context['cumulative_move_pct'],20.0)
+        facts=company_narrative.facts_for(material['snapshot'],material)
+        self.assertEqual(facts['scenario.id']['value'],'scenario_aaa')
+        self.assertEqual(facts['scenario.cumulative_move_pct']['value'],20.0)
 
     def test_ai_receives_all_available_daily_bars_not_only_sixty(self):
         material=self.packet()

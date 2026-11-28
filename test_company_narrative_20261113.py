@@ -36,6 +36,24 @@ class NarrativeTests(unittest.TestCase):
         self.assertEqual(result['status'],'COMPLETE');self.assertIn('4,64 USD',result['sections']['technical']['text'])
         self.assertIn('różne aspekty',result['sections']['technical']['text'])
 
+    def test_review_fingerprint_ignores_refresh_time_but_changes_after_material_move(self):
+        material={'snapshot':{
+            'ticker':'SZR.WA','price':.30,'acquired_at':'2026-11-27T10:00:00+00:00',
+            'price_matrix':{'anchor_price':.252,'reference_session':'2026-11-26'},
+            'indicators':{'rsi':61.,'adx':27.,'last_macd_hist':.01},
+            'trend_context':{'horizons':{'short':{'direction':'UP'},'long':{'direction':'UP'}}},
+            'multi_session_scenario':{'scenario_id':'szr-up','phase':'TECHNICAL_WATCH',
+                'confirmed_sessions':1,'initial_reference_price':.046,
+                'cumulative_move_pct':552.17,'ai_milestone':{'milestone':0}}},
+            'daily_candles':[],'sources':[],'setup':{'reason':'BREAKOUT','breakout_20d':True}}
+        first=narrative.review_fingerprint(material)
+        refreshed=copy.deepcopy(material)
+        refreshed['snapshot']['acquired_at']='2026-11-27T10:15:00+00:00'
+        refreshed['selection']={'roles':['TOP5','PORTFOLIO']}
+        self.assertEqual(first,narrative.review_fingerprint(refreshed))
+        moved=copy.deepcopy(material);moved['snapshot']['price']=.33
+        self.assertNotEqual(first,narrative.review_fingerprint(moved))
+
     def test_unknown_reference_drops_only_affected_section(self):
         wire=fixture_narrative();wire['technical']={'text':'Cena [unknown] ma znaczenie dla oceny.','references':['unknown']}
         result=narrative.checked(wire,self.facts)
@@ -200,5 +218,23 @@ class NarrativeTests(unittest.TestCase):
         self.assertEqual(facts['supplement.vwap']['value'],4.5)
         self.assertEqual(facts['supplement.fibonacci.1']['value'],4.4)
         self.assertEqual(facts['scenario.condition.level']['value'],4.78)
+
+    def test_multisession_scenario_and_daily_move_are_separate_referenceable_facts(self):
+        snap={**self.snapshot,'price':.256,'currency':'PLN','price_matrix':{
+            'anchor_price':.304,'change_pct':-15.7894736842}}
+        material={'scenario_context':{
+            'scenario_id':'scenario_szr','started_at':'2026-11-09T08:00:00+00:00',
+            'start_session':'2026-11-09','initial_reference_price':.046,
+            'initial_trigger_price':.081,'breakout_level':.0495,
+            'invalidation_level':.046,'latest_price':.256,'peak_price':.326,
+            'cumulative_move_pct':456.52173913,'confirmed_sessions':14,
+            'phase':'AI_DUE','ai_milestone':{'reason':'INITIAL_MATERIAL_MOVE','milestone':0}}}
+        facts=narrative.facts_for(snap,material)
+        self.assertAlmostEqual(facts['tracking.change_pct']['value'],-15.7894736842)
+        self.assertAlmostEqual(facts['scenario.cumulative_move_pct']['value'],456.52173913)
+        self.assertEqual(facts['scenario.id']['value'],'scenario_szr')
+        self.assertEqual(facts['scenario.confirmed_sessions']['value'],14)
+        self.assertNotEqual(facts['tracking.reference_price']['value'],
+                            facts['scenario.initial_reference_price']['value'])
 
 if __name__=='__main__':unittest.main()

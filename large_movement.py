@@ -15,23 +15,55 @@ import market_intelligence as facts
 import company_narrative
 import ai_model_policy
 import session_context
+import scenario_matrix
 
 CONTRACT='KI-LARGE-MOVEMENT-20261113-v3'
 MAX_CALLS_DAY=ai_model_policy.MAX_AUTOMATIC_CALLS_DAY
+MAX_CALLS_GPW=ai_model_policy.MAX_AUTOMATIC_CALLS_GPW
+MAX_CALLS_USA=ai_model_policy.MAX_AUTOMATIC_CALLS_USA
+PORTFOLIO_RESERVE=ai_model_policy.AUTOMATIC_PORTFOLIO_RESERVE
 MAX_CALLS_TICKER_DAY=4
 MAX_NEW_CYCLE=4
 RECOVERY_PREFIX='large_recovery:time_contract_v1:'
 
 
-def automatic_ai_usage(c,start,ticker=None):
-    """Count one shared automatic budget across both production AI queues."""
-    suffix=' AND ticker=?' if ticker else ''
-    args=(start,ticker) if ticker else (start,)
+def automatic_ai_usage(c,start,ticker=None,market=None,exclude_analysis_event=None):
+    """Count one shared automatic budget across every production AI queue."""
+    conditions=[];values=[start]
+    if ticker:conditions.append('ticker=?');values.append(ticker)
+    if market=='GPW':conditions.append("ticker LIKE '%.WA'")
+    elif market=='USA':conditions.append("ticker NOT LIKE '%.WA'")
+    suffix=(' AND '+' AND '.join(conditions)) if conditions else ''
+    args=tuple(values)
     used=c.execute('SELECT count(*) FROM large_movement_jobs WHERE started_at>=?'+suffix,args).fetchone()[0]
     radar_exists=c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='radar_ai_jobs'").fetchone()
     if radar_exists:
         used+=c.execute("SELECT count(*) FROM radar_ai_jobs WHERE started_at>=? AND COALESCE(json_extract(packet,'$.manual_requested'),0)<>1"+suffix,args).fetchone()[0]
+    analysis_exists=c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='analysis_jobs'").fetchone()
+    if analysis_exists:
+        event_conditions=[];event_values=[start]
+        if ticker:event_conditions.append('e.ticker=?');event_values.append(ticker)
+        if market=='GPW':event_conditions.append("e.ticker LIKE '%.WA'")
+        elif market=='USA':event_conditions.append("e.ticker NOT LIKE '%.WA'")
+        if exclude_analysis_event:event_conditions.append('j.event_id<>?');event_values.append(exclude_analysis_event)
+        event_suffix=(' AND '+' AND '.join(event_conditions)) if event_conditions else ''
+        used+=c.execute("""SELECT count(*) FROM analysis_jobs j JOIN events e ON e.id=j.event_id
+            WHERE e.created_at>=? AND j.state IN ('BUSY_AI','DONE','REVIEW_REQUIRED','FAILED')"""+event_suffix,
+            tuple(event_values)).fetchone()[0]
     return used
+
+
+def automatic_ai_budget(c,start,ticker,portfolio=False,exclude_analysis_event=None):
+    market='GPW' if str(ticker).upper().endswith('.WA') else 'USA'
+    total=automatic_ai_usage(c,start,exclude_analysis_event=exclude_analysis_event)
+    market_used=automatic_ai_usage(c,start,market=market,exclude_analysis_event=exclude_analysis_event)
+    ticker_used=automatic_ai_usage(c,start,ticker=ticker,exclude_analysis_event=exclude_analysis_event)
+    market_limit=MAX_CALLS_GPW if market=='GPW' else MAX_CALLS_USA
+    general_limit=MAX_CALLS_DAY if portfolio else MAX_CALLS_DAY-PORTFOLIO_RESERVE
+    return {'market':market,'total':total,'market_used':market_used,'ticker_used':ticker_used,
+            'market_limit':market_limit,'total_limit':general_limit,
+            'allowed':total<general_limit and (portfolio or market_used<market_limit)
+                      and ticker_used<MAX_CALLS_TICKER_DAY}
 
 
 SCHEMA='''CREATE TABLE IF NOT EXISTS large_movement_cases(
@@ -336,16 +368,29 @@ def packet(api,store,snapshot,rows,local):
     targets,supports=levels(rows,snapshot['price'],local)
     for value in targets.values():value['potential_pct']=(value['price']/snapshot['price']-1)*100
     manifest=api.build_analysis_manifest({'snapshot':snapshot,'autonomous_assessment_version':1},{'sources':sources})
+    scenario=(snapshot.get('multi_session_scenario') or
+              scenario_matrix.context(store,snapshot['ticker']) or {})
+    if not scenario and local.get('scenario_id'):
+        scenario={
+            'scenario_id':local.get('scenario_id'),
+            'cumulative_move_pct':local.get('scenario_cumulative_move_pct'),
+            'breakout_level':local.get('scenario_breakout_level'),
+            'confirmed_sessions':local.get('confirmed_sessions'),
+            'ai_milestone':{'reason':local.get('scenario_ai_reason'),
+                            'milestone':local.get('scenario_ai_milestone')},
+        }
     result={'contract':CONTRACT,'ticker':snapshot['ticker'],'as_of':snapshot['acquired_at'],
             'snapshot':copy.deepcopy(snapshot),'daily_candles':rows[-260:], 'daily_summary':background.get('daily_history'),
             'daily_coverage':{'requested_weeks':52,'sessions':len(rows[-260:]),
                 'first_session':rows[0]['time'] if rows else None,'last_session':rows[-1]['time'] if rows else None,
                 'scope':'Dostępne zamknięte sesje z ostatnich 52 tygodni; braki nie są uzupełniane sztucznymi świecami.'},
             'session_context':api.company_review.session_context.build(snapshot),'company_background':background,
-            'analysis_manifest':manifest,'sources':sources,'setup':local,'targets':targets,'invalidation_levels':supports}
+            'analysis_manifest':manifest,'sources':sources,'setup':local,'targets':targets,'invalidation_levels':supports,
+            'scenario_context':copy.deepcopy(scenario) if scenario else None}
     result['snapshot'].pop('chart_history',None)
     result['breakout_reference']=breakout_reference(snapshot,rows)
     attach_sources(api,result,sources)
+    result['review_fingerprint']=company_narrative.review_fingerprint(result)
     result['time_windows']=['UNESTIMATED','S1_4','W1_3']+(['W4_8'] if len(rows)>=60 else [])+(['M2_6'] if len(rows)>=210 else [])
     return result
 
@@ -584,7 +629,7 @@ def update_case(api,store,snapshot,rows,cycle):
              cycle if new!=status and new in ('ACTIVE','INVALIDATED','TARGET_REACHED','BASIS_REVIEW') else row['notice_cycle'],ticker))
 
 
-def consider(api,store,snapshot,cycle,now=None,admission=None):
+def consider(api,store,snapshot,cycle,now=None,admission=None,scenario=None):
     """Evaluate a current snapshot; confirmed TOP 5 may request one wider review."""
     current=facts.stamp(now or api.utc_now());at=facts.stamp(snapshot['acquired_at']);ticker=snapshot['ticker']
     if not at or not timedelta(0)<=current-at<=timedelta(minutes=30):return 'STALE'
@@ -599,12 +644,24 @@ def consider(api,store,snapshot,cycle,now=None,admission=None):
     if admission=='TOP5_FINAL':
         local={**local,'admission':'TOP5_FINAL',
                'admission_reason':'Końcowa wzrostowa kwalifikacja TOP 5 wymaga osobnej oceny szerszego potencjału.'}
+    elif admission=='PERSISTENT_SCENARIO_REVIEW':
+        initial=(scenario or {}).get('ai_reason')=='INITIAL_MATERIAL_MOVE'
+        local={**local,'admission':'PERSISTENT_SCENARIO_REVIEW',
+               'admission_reason':('Pierwszy istotny ruch rozpoczął trwały scenariusz i wymaga pełnej oceny AI.'
+                    if initial else 'Trzy unikalne zamknięte sesje wymagają aktualizacji pełnej oceny AI.'),
+               'scenario_id':(scenario or {}).get('scenario_id'),
+               'scenario_ai_reason':(scenario or {}).get('ai_reason'),
+               'scenario_ai_milestone':(scenario or {}).get('ai_milestone'),
+               'confirmed_sessions':(scenario or {}).get('confirmed_sessions'),
+               'scenario_cumulative_move_pct':(scenario or {}).get('cumulative_move_pct'),
+               'scenario_breakout_level':(scenario or {}).get('breakout_level')}
     with store.connection() as c:
         existing=c.execute("SELECT status FROM large_movement_cases WHERE ticker=? AND status IN ('ACTIVE','WATCHING','WAIT','REVIEW_DUE','REVIEW_FAILED')",(ticker,)).fetchone()
     admitted_top5=admission=='TOP5_FINAL' and local['reason']=='NO_MATERIAL_SETUP'
-    if not local['eligible'] and not admitted_top5 and not (existing and local['reason']=='NO_MATERIAL_SETUP'):
+    admitted_scenario=admission=='PERSISTENT_SCENARIO_REVIEW'
+    if not local['eligible'] and not admitted_top5 and not admitted_scenario and not (existing and local['reason']=='NO_MATERIAL_SETUP'):
         save_diagnostic(api,store,ticker,snapshot['acquired_at'],local['reason']);return local['reason']
-    if local['eligible']:
+    if local['eligible'] or admitted_scenario:
         save_technical_watch(api,store,snapshot,rows,local,cycle)
     with store.connection() as c:
         pending=c.execute("SELECT 1 FROM large_movement_jobs WHERE ticker=? AND state IN ('QUEUED','RUNNING') LIMIT 1",(ticker,)).fetchone()
@@ -629,7 +686,7 @@ def consider(api,store,snapshot,cycle,now=None,admission=None):
                 state='DEFERRED_BUDGET'
         save_diagnostic(api,store,ticker,snapshot['acquired_at'],state,job_id=deferred['id'],setup=local)
         return state
-    if previous:
+    if previous and not admitted_scenario:
         elapsed=current-facts.stamp(previous['created_at'])
         previous_packet=load(api,previous['packet']);old=previous_packet.get('snapshot') or {}
         old_price=old.get('price');old_day=str(old.get('candle_time',''))[:10]
@@ -639,21 +696,26 @@ def consider(api,store,snapshot,cycle,now=None,admission=None):
         technical_change=trend_key(snapshot)!=trend_key(old)
         news_change=source_key(snapshot)!=source_key(old)
         if elapsed<timedelta(minutes=30) or not (material_change or technical_change or news_change or str(snapshot.get('candle_time',''))[:10]!=old_day):return 'NO_MATERIAL_CHANGE'
-    if count>=MAX_NEW_CYCLE:
+    if count>=MAX_NEW_CYCLE and not admitted_scenario:
         save_diagnostic(api,store,ticker,snapshot['acquired_at'],'CYCLE_LIMIT');return 'CYCLE_LIMIT'
     with store.connection() as c:
         start=current.astimezone(timezone.utc).replace(hour=0,minute=0,second=0,microsecond=0).isoformat()
-        used=automatic_ai_usage(c,start)
-        ticker_used=automatic_ai_usage(c,start,ticker)
+        budget=automatic_ai_budget(c,start,ticker)
     material=packet(api,store,snapshot,rows,local)
+    fingerprint=material['review_fingerprint']
     identifier=hashlib.sha256((ticker+cycle+snapshot['acquired_at']).encode()).hexdigest()[:32]
     with store.transaction() as c:
         c.execute("DELETE FROM large_movement_jobs WHERE created_at<? AND state NOT IN ('QUEUED','RUNNING','DEFERRED_BUDGET') AND id NOT IN (SELECT job_id FROM large_movement_cases WHERE job_id IS NOT NULL)",
                   ((current-timedelta(days=90)).isoformat(),))
         if c.execute("SELECT 1 FROM large_movement_jobs WHERE ticker=? AND state IN ('QUEUED','RUNNING','DEFERRED_BUDGET')",(ticker,)).fetchone():return 'IN_PROGRESS'
+        radar_exists=c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='radar_ai_jobs'").fetchone()
+        if radar_exists and c.execute("""SELECT 1 FROM radar_ai_jobs WHERE ticker=?
+            AND json_extract(packet,'$.material.review_fingerprint')=?
+            AND state NOT IN ('FAILED','INVALID_PACKET','PACKET_TOO_LARGE','EXPIRED') LIMIT 1""",
+            (ticker,fingerprint)).fetchone():return 'ALREADY_REVIEWED'
         c.execute('INSERT INTO large_movement_jobs(id,ticker,cycle_id,state,created_at,packet) VALUES(?,?,?,?,?,?)',
-            (identifier,ticker,cycle,'DEFERRED_BUDGET' if used>=MAX_CALLS_DAY or ticker_used>=MAX_CALLS_TICKER_DAY else 'QUEUED',current.isoformat(),api.json_text(material)))
-    state='DEFERRED_BUDGET' if used>=MAX_CALLS_DAY or ticker_used>=MAX_CALLS_TICKER_DAY else 'QUEUED'
+            (identifier,ticker,cycle,'QUEUED' if budget['allowed'] else 'DEFERRED_BUDGET',current.isoformat(),api.json_text(material)))
+    state='QUEUED' if budget['allowed'] else 'DEFERRED_BUDGET'
     save_diagnostic(api,store,ticker,snapshot['acquired_at'],state,job_id=identifier,setup=local)
     return state
 
@@ -803,9 +865,8 @@ def process_once(api,store,keys,now=None,transport=None):
         news_status=load(api,news[0]).get('status') if news else None
         if news_status in ('QUEUED','RUNNING') and current-facts.stamp(row['created_at'])<timedelta(minutes=3):return False
         start=current.astimezone(timezone.utc).replace(hour=0,minute=0,second=0,microsecond=0).isoformat()
-        used=automatic_ai_usage(c,start)
-        ticker_used=automatic_ai_usage(c,start,row['ticker'])
-        reason='EXPIRED' if current-at>timedelta(minutes=45) else 'DEFERRED_BUDGET' if used>=MAX_CALLS_DAY or ticker_used>=MAX_CALLS_TICKER_DAY else 'KEY_MISSING' if not keys.get('OPENAI_API_KEY') else None
+        budget=automatic_ai_budget(c,start,row['ticker'])
+        reason='EXPIRED' if current-at>timedelta(minutes=45) else 'DEFERRED_BUDGET' if not budget['allowed'] else 'KEY_MISSING' if not keys.get('OPENAI_API_KEY') else None
         if reason:
             c.execute('UPDATE large_movement_jobs SET state=?,finished_at=? WHERE id=?',
                       (reason,None if reason=='DEFERRED_BUDGET' else iso,row['id']))
@@ -1051,7 +1112,7 @@ def render(api,store):
     with st.expander('Zakończone lub odrzucone tezy'):
         group('Zakończone lub odrzucone',('INVALIDATED','TARGET_REACHED','REJECT'),'large_archive_page')
     with st.expander('Dane, źródła i diagnostyka kwalifikacji'):
-        st.caption('Do 12 dodatkowych wywołań AI na dobę UTC i 4 nowe oceny na cykl. Ponowna ocena: co najmniej 30 minut oraz zmiana ceny o 10%, układu trendów, źródeł lub nowa sesja. Błędy nie są ponawiane automatycznie.')
+        st.caption('Wspólny automat: do 100 ocen na dobę UTC — 48 GPW, 48 USA/Nasdaq i 4 chronione dla portfela. Ponowna ocena wymaga istotnej zmiany; niezmienione dane są deduplikowane. Błędy nie są ponawiane automatycznie.')
         with store.connection() as c:
             query="SELECT ticker,state,created_at,error_type FROM large_movement_jobs"+(' WHERE ticker=?' if ticker else '')+' ORDER BY created_at DESC LIMIT 20'
             jobs=[dict(r) for r in c.execute(query,(ticker,) if ticker else ())]

@@ -21,10 +21,10 @@ LABELS={TOP:'Wzrost · kompletny plan techniczny',WATCH:'Wzrost do obserwacji ·
         WARNING:'Ostrzeżenie spadkowe',PANEL:'Tylko panel'}
 
 
-def coordinate_large_movement(api,store,snapshot,cycle,now):
+def coordinate_large_movement(api,store,snapshot,cycle,now,admission=None,scenario=None):
     """Central orchestration branch; independent of the short intraday rank."""
     import large_movement
-    try:status=large_movement.consider(api,store,snapshot,cycle,now)
+    try:status=large_movement.consider(api,store,snapshot,cycle,now,admission=admission,scenario=scenario)
     except Exception as exc:
         large_movement.save_diagnostic(api,store,snapshot['ticker'],snapshot['acquired_at'],'PREPARATION_FAILED',error_type=type(exc).__name__)
         status='PREPARATION_FAILED'

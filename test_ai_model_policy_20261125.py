@@ -15,13 +15,19 @@ class ModelPolicyTests(unittest.TestCase):
         self.assertEqual(policy.MODEL,'gpt-6-luna')
         self.assertEqual(policy.REASONING_EFFORT,'none')
         self.assertEqual(policy.FULL_MAX_TOKENS,6600)
-        self.assertEqual(policy.MAX_AUTOMATIC_CALLS_DAY,48)
+        self.assertEqual(policy.MAX_AUTOMATIC_CALLS_DAY,100)
+        self.assertEqual(policy.MAX_AUTOMATIC_CALLS_GPW,48)
+        self.assertEqual(policy.MAX_AUTOMATIC_CALLS_USA,48)
+        self.assertEqual(policy.AUTOMATIC_PORTFOLIO_RESERVE,4)
         self.assertEqual(policy.chat_parameters(),{
             'model':'gpt-6-luna','reasoning_effort':'none'})
 
     def test_shared_limits_and_prices(self):
         self.assertEqual(company_narrative.FULL_MAX_TOKENS,6600)
-        self.assertEqual(large_movement.MAX_CALLS_DAY,48)
+        self.assertEqual(large_movement.MAX_CALLS_DAY,100)
+        self.assertEqual(large_movement.MAX_CALLS_GPW,48)
+        self.assertEqual(large_movement.MAX_CALLS_USA,48)
+        self.assertEqual(large_movement.PORTFOLIO_RESERVE,4)
         self.assertEqual(ki_assistant.MODEL,'gpt-6-luna')
         self.assertEqual(ki_assistant.INPUT_MICRO,0.10)
         self.assertEqual(ki_assistant.OUTPUT_MICRO,0.50)

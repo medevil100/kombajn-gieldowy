@@ -140,6 +140,26 @@ class PortfolioCardsTests(unittest.TestCase):
         self.assertEqual((failed['rate'],failed['effective_date']),(4.12,'2026-11-20'))
         self.assertEqual(failed['error'],'URLError')
 
+    def test_portfolio_52_week_range_uses_saved_daily_history_without_metadata(self):
+        start=datetime(2025,11,28,tzinfo=timezone.utc)
+        with self.store.transaction() as c:
+            for i in range(220):
+                day=(start+timedelta(days=i)).date().isoformat()
+                c.execute('''INSERT OR REPLACE INTO daily_candles VALUES(
+                    ?,?,?,?,?,?,?,?,?,?)''',('AAA',day,1.0,1.5+i/1000,.8,1.2,1000,
+                    day+'T21:00:00+00:00','Yahoo Finance','{}'))
+        window=KI.stored_market_52_week_range(
+            self.store,'AAA','USD','2026-11-27T15:00:00+00:00')
+        self.assertIsNotNone(window)
+        self.assertEqual(window['low'],.8)
+        self.assertEqual(window['sample_count'],220)
+        markup=portfolio_view.cards_html([{'Ticker':'AAA','_currency':'USD',
+            '_market_52_week_range':window,'_fresh':True}])
+        self.assertIn('Zakres 52 tygodni',markup)
+        self.assertIn('Zapisana historia dzienna Yahoo Finance',markup)
+        self.assertIn('220 zamkniętych sesji',markup)
+        self.assertNotIn('Oczekuje na odczyt Yahoo Finance',markup.split('Średni cel analityków')[0])
+
     def test_position_editor_preserves_existing_alert_thresholds(self):
         app=self.app()
         app.number_input(key='portfolio_shares_AAA').set_value(20.)
@@ -156,6 +176,16 @@ class PortfolioCardsTests(unittest.TestCase):
         for expected in ('SL · Twój próg','TP · Twój próg','1,2000','2,5000','Wyzwolony','Ustawiony','13:00:00 CET'):
             self.assertIn(expected,markup)
         self.assertIn('nie są wyliczonym planem technicznym',markup)
+
+    def test_completed_shared_ai_is_always_attached_to_portfolio_card(self):
+        row={'Ticker':'AAA','Cena':'2,0000 USD','Zmiana 1H':'+1,00%',
+             '_fresh':True,'_shared_ai':{
+                 'verdict_label':'obserwować','finished_at':'2026-11-27T15:30:00+00:00',
+                 'narrative_html':'<section class="ki-ai-narrative">Pełne uzasadnienie</section>'}}
+        markup=portfolio_view.cards_html([row])
+        self.assertIn('Wspólna ocena AI · obserwować',markup)
+        self.assertIn('obowiązkowo przekazana do portfela bez nowego wywołania AI',markup)
+        self.assertIn('Pełne uzasadnienie',markup)
 
     def test_missing_price_keeps_manual_thresholds_without_fake_freshness(self):
         app=self.app()
@@ -207,7 +237,9 @@ class PortfolioCardsTests(unittest.TestCase):
         snapshot,now=plan_fixtures.TradePlanTests().sample()
         start=now.replace(minute=0,second=0,microsecond=0)
         snapshot.update(candle_time=start.isoformat(),candle_end=(start+timedelta(hours=1)).isoformat(),
-                        candle_status='OPEN',price_matrix={'change_pct':3.,'anchor_price':9.7})
+                        candle_status='OPEN',price_matrix={'change_pct':3.,'anchor_price':9.7,
+                            'reference_session':KI.required_daily_session(
+                                snapshot['ticker'],snapshot['acquired_at'])})
         with self.store.transaction() as c:
             c.execute('INSERT INTO observations(ticker,interval,candle_time,acquired_at,candle_status,payload) VALUES(?,?,?,?,?,?)',
                 ('AAA','1h',snapshot['candle_time'],snapshot['acquired_at'],'OPEN',json.dumps(snapshot)))
